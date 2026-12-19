@@ -12,6 +12,7 @@ standard library only.
 """
 from __future__ import annotations
 
+import random
 from collections import defaultdict
 
 from .data import TAGS, Example, build_gazetteer, extract_entities
@@ -19,13 +20,14 @@ from .data import TAGS, Example, build_gazetteer, extract_entities
 START = "<START>"
 
 
-def token_features(tokens: list[str], i: int, gazetteer: dict) -> list[str]:
+def token_features(tokens: list[str], i: int, gazetteer: dict,
+                   keep_identity: bool = True) -> list[str]:
     """Feature templates for position ``i`` (CRF-style)."""
     tok = tokens[i]
     lower = tok.lower()
     feats = [
         "bias",
-        f"w={lower}",
+        f"w={lower}" if keep_identity else "w=<UNK>",
         f"suffix3={lower[-3:]}",
         f"prefix2={lower[:2]}",
         f"is_title={tok.istitle()}",
@@ -34,8 +36,9 @@ def token_features(tokens: list[str], i: int, gazetteer: dict) -> list[str]:
         f"has_digit={any(c.isdigit() for c in tok)}",
         f"pos0={i == 0}",
     ]
-    for etype in sorted(gazetteer.get(lower, ())):
-        feats.append(f"gaz={etype}")
+    if keep_identity:
+        for etype in sorted(gazetteer.get(lower, ())):
+            feats.append(f"gaz={etype}")
     if i > 0:
         prev = tokens[i - 1]
         feats += [f"prev_w={prev.lower()}", f"prev_title={prev.istitle()}"]
@@ -67,11 +70,12 @@ class SequenceLabeller:
     def _transition(self, prev: str, tag: str) -> float:
         return self.weights[f"trans:{prev}->{tag}"]
 
-    def decode(self, tokens: list[str]) -> list[str]:
+    def decode(self, tokens: list[str], word_mask: list[bool] | None = None) -> list[str]:
         """Exact Viterbi decoding with BIO constraints."""
         if not tokens:
             return []
-        feats = [token_features(tokens, i, self.gazetteer)
+        feats = [token_features(tokens, i, self.gazetteer,
+                                keep_identity=word_mask[i] if word_mask else True)
                  for i in range(len(tokens))]
         # dp[tag] = (best score, backpointer list)
         dp = {tag: (self._transition(START, tag) + self._emission(feats[0], tag), [])
@@ -94,9 +98,10 @@ class SequenceLabeller:
         return dp[best_tag][1] + [best_tag]
 
     # -- training ----------------------------------------------------
-    def _update(self, tokens, gold, pred, lr: float = 1.0):
+    def _update(self, tokens, gold, pred, lr: float = 1.0, word_mask=None):
         for i, tok in enumerate(tokens):
-            feats = token_features(tokens, i, self.gazetteer)
+            feats = token_features(tokens, i, self.gazetteer,
+                                   keep_identity=word_mask[i] if word_mask else True)
             for f in feats:
                 self.weights[f"{f}|{gold[i]}"] += lr
                 self.weights[f"{f}|{pred[i]}"] -= lr
@@ -107,28 +112,38 @@ class SequenceLabeller:
             self.weights[f"trans:{prev_g}->{tag_g}"] += lr
             self.weights[f"trans:{prev_p}->{tag_p}"] -= lr
 
-    def fit(self, examples: list[Example], epochs: int = 8) -> list[float]:
-        """Train with averaged structured perceptron; return epoch errors."""
+    def fit(self, examples: list[Example], epochs: int = 8,
+            word_dropout: float = 0.5, seed: int = 0) -> list[float]:
+        """Train with averaged structured perceptron; return epoch errors.
+
+        Weights are snapshotted at the end of each epoch and averaged
+        (epoch-snapshot averaging), which stabilises the perceptron
+        without tracking a running total after every example.
+        """
         if not self.gazetteer:
             self.gazetteer = build_gazetteer(examples)
         totals: dict[str, float] = defaultdict(float)
         history = []
-        steps = 0
-        for epoch in range(epochs):
+        rng = random.Random(seed)
+        for _epoch in range(epochs):
             errors = 0
-            for ex in examples:
-                pred = self.decode(ex.tokens)
+            order = list(examples)
+            rng.shuffle(order)
+            for ex in order:
+                # Word-identity dropout: randomly hide w=/gazetteer
+                # features so the model must use capitalisation and
+                # context, which is what generalises to unseen names.
+                mask = [rng.random() >= word_dropout for _ in ex.tokens]
+                pred = self.decode(ex.tokens, word_mask=mask)
                 if pred != ex.tags:
                     errors += 1
-                    self._update(ex.tokens, ex.tags, pred)
-                steps += 1
-                for key, val in self.weights.items():
-                    totals[key] += val
+                    self._update(ex.tokens, ex.tags, pred, word_mask=mask)
             history.append(errors / max(len(examples), 1))
-        # Replace weights with their running average (better generalisation).
-        if steps:
+            for key, val in self.weights.items():
+                totals[key] += val
+        if epochs:
             self.weights = defaultdict(
-                float, {k: v / steps for k, v in totals.items()})
+                float, {k: v / epochs for k, v in totals.items()})
         return history
 
     def predict(self, tokens: list[str]) -> list[str]:
