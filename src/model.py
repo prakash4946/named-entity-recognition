@@ -1,0 +1,170 @@
+"""CRF-style sequence labeller trained with the structured perceptron.
+
+The model scores a tag sequence as the sum of per-token feature weights
+(emissions, including gazetteer and capitalisation features) plus
+learned transition weights between consecutive tags.  Decoding is exact
+Viterbi dynamic programming with BIO validity constraints (an I-X tag
+may only follow B-X / I-X).  Training is the averaged structured
+perceptron: decode, and if the prediction differs from gold, move
+weights toward the gold sequence's features and away from the
+predicted sequence's features.  Implemented from scratch with the
+standard library only.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+
+from .data import TAGS, Example, build_gazetteer, extract_entities
+
+START = "<START>"
+
+
+def token_features(tokens: list[str], i: int, gazetteer: dict) -> list[str]:
+    """Feature templates for position ``i`` (CRF-style)."""
+    tok = tokens[i]
+    lower = tok.lower()
+    feats = [
+        "bias",
+        f"w={lower}",
+        f"suffix3={lower[-3:]}",
+        f"prefix2={lower[:2]}",
+        f"is_title={tok.istitle()}",
+        f"is_upper={tok.isupper()}",
+        f"is_alpha={tok.isalpha()}",
+        f"has_digit={any(c.isdigit() for c in tok)}",
+        f"pos0={i == 0}",
+    ]
+    for etype in sorted(gazetteer.get(lower, ())):
+        feats.append(f"gaz={etype}")
+    if i > 0:
+        prev = tokens[i - 1]
+        feats += [f"prev_w={prev.lower()}", f"prev_title={prev.istitle()}"]
+    else:
+        feats.append("BOS")
+    if i + 1 < len(tokens):
+        nxt = tokens[i + 1]
+        feats += [f"next_w={nxt.lower()}", f"next_title={nxt.istitle()}"]
+    else:
+        feats.append("EOS")
+    return feats
+
+
+def _valid(prev: str, tag: str) -> bool:
+    if tag.startswith("I-"):
+        return prev in (f"B-{tag[2:]}", f"I-{tag[2:]}")
+    return True
+
+
+class SequenceLabeller:
+    def __init__(self, gazetteer: dict | None = None):
+        self.weights: dict[str, float] = defaultdict(float)
+        self.gazetteer = gazetteer or {}
+
+    # -- scoring -----------------------------------------------------
+    def _emission(self, feats: list[str], tag: str) -> float:
+        return sum(self.weights[f"{f}|{tag}"] for f in feats)
+
+    def _transition(self, prev: str, tag: str) -> float:
+        return self.weights[f"trans:{prev}->{tag}"]
+
+    def decode(self, tokens: list[str]) -> list[str]:
+        """Exact Viterbi decoding with BIO constraints."""
+        if not tokens:
+            return []
+        feats = [token_features(tokens, i, self.gazetteer)
+                 for i in range(len(tokens))]
+        # dp[tag] = (best score, backpointer list)
+        dp = {tag: (self._transition(START, tag) + self._emission(feats[0], tag), [])
+              for tag in TAGS if _valid(START, tag)}
+        for i in range(1, len(tokens)):
+            new_dp = {}
+            for tag in TAGS:
+                best_score, best_path = None, None
+                emit = self._emission(feats[i], tag)
+                for prev, (score, path) in dp.items():
+                    if not _valid(prev, tag):
+                        continue
+                    cand = score + self._transition(prev, tag) + emit
+                    if best_score is None or cand > best_score:
+                        best_score, best_path = cand, path + [prev]
+                if best_score is not None:
+                    new_dp[tag] = (best_score, best_path)
+            dp = new_dp
+        best_tag = max(dp, key=lambda t: dp[t][0])
+        return dp[best_tag][1] + [best_tag]
+
+    # -- training ----------------------------------------------------
+    def _update(self, tokens, gold, pred, lr: float = 1.0):
+        for i, tok in enumerate(tokens):
+            feats = token_features(tokens, i, self.gazetteer)
+            for f in feats:
+                self.weights[f"{f}|{gold[i]}"] += lr
+                self.weights[f"{f}|{pred[i]}"] -= lr
+        gold_seq = [START] + gold
+        pred_seq = [START] + pred
+        for prev_g, tag_g, prev_p, tag_p in zip(
+                gold_seq, gold, pred_seq, pred):
+            self.weights[f"trans:{prev_g}->{tag_g}"] += lr
+            self.weights[f"trans:{prev_p}->{tag_p}"] -= lr
+
+    def fit(self, examples: list[Example], epochs: int = 8) -> list[float]:
+        """Train with averaged structured perceptron; return epoch errors."""
+        if not self.gazetteer:
+            self.gazetteer = build_gazetteer(examples)
+        totals: dict[str, float] = defaultdict(float)
+        history = []
+        steps = 0
+        for epoch in range(epochs):
+            errors = 0
+            for ex in examples:
+                pred = self.decode(ex.tokens)
+                if pred != ex.tags:
+                    errors += 1
+                    self._update(ex.tokens, ex.tags, pred)
+                steps += 1
+                for key, val in self.weights.items():
+                    totals[key] += val
+            history.append(errors / max(len(examples), 1))
+        # Replace weights with their running average (better generalisation).
+        if steps:
+            self.weights = defaultdict(
+                float, {k: v / steps for k, v in totals.items()})
+        return history
+
+    def predict(self, tokens: list[str]) -> list[str]:
+        return self.decode(tokens)
+
+
+def entity_scores(gold_examples: list[Example],
+                  predicted_tags: list[list[str]]) -> dict:
+    """Entity-level (exact span + type) precision / recall / F1."""
+    tp = fp = fn = 0
+    per_type: dict[str, dict[str, int]] = {}
+    for ex, pred in zip(gold_examples, predicted_tags):
+        gold = set(extract_entities(ex.tags))
+        guess = set(extract_entities(pred))
+        tp += len(gold & guess)
+        fp += len(guess - gold)
+        fn += len(gold - guess)
+        for span in gold | guess:
+            bucket = per_type.setdefault(span[0], {"tp": 0, "fp": 0, "fn": 0})
+            if span in gold and span in guess:
+                bucket["tp"] += 1
+            elif span in guess:
+                bucket["fp"] += 1
+            else:
+                bucket["fn"] += 1
+
+    def prf(t, f_p, f_n):
+        p = t / (t + f_p) if t + f_p else 0.0
+        r = t / (t + f_n) if t + f_n else 0.0
+        f1 = 2 * p * r / (p + r) if p + r else 0.0
+        return round(p, 4), round(r, 4), round(f1, 4)
+
+    p, r, f1 = prf(tp, fp, fn)
+    breakdown = {}
+    for etype, b in sorted(per_type.items()):
+        bp, br, bf = prf(b["tp"], b["fp"], b["fn"])
+        breakdown[etype] = {"precision": bp, "recall": br, "f1": bf, **b}
+    return {"precision": p, "recall": r, "f1": f1,
+            "tp": tp, "fp": fp, "fn": fn, "per_type": breakdown}
