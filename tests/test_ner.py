@@ -43,5 +43,19 @@ class TestModel(unittest.TestCase):
         self.assertEqual(scores["f1"], 1.0)
 
 
+
+class TestSecurityBounds(unittest.TestCase):
+    def test_predict_rejects_oversized_input(self):
+        model = SequenceLabeller()
+        with self.assertRaises(ValueError):
+            model.predict(["word"] * 100_001)
+        with self.assertRaises(ValueError):
+            model.decode(["word"] * 100_001)
+
+    def test_long_input_decodes_with_backpointers(self):
+        model = SequenceLabeller()
+        pred = model.predict(["Alice", "joined", "Acme", "today"] * 1_250)
+        self.assertEqual(len(pred), 5_000)
+
 if __name__ == "__main__":
     unittest.main()
