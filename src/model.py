@@ -18,6 +18,7 @@ from collections import defaultdict
 from .data import TAGS, Example, build_gazetteer, extract_entities
 
 START = "<START>"
+MAX_TOKENS = 100_000
 
 
 def token_features(tokens: list[str], i: int, gazetteer: dict,
@@ -71,31 +72,45 @@ class SequenceLabeller:
         return self.weights[f"trans:{prev}->{tag}"]
 
     def decode(self, tokens: list[str], word_mask: list[bool] | None = None) -> list[str]:
-        """Exact Viterbi decoding with BIO constraints."""
+        """Exact Viterbi decoding with BIO constraints.
+
+        Uses per-step backpointers (O(n * tags) memory) instead of copying
+        a path list per state (O(n^2)), and rejects oversized inputs.
+        """
+        if len(tokens) > MAX_TOKENS:
+            raise ValueError(f"at most {MAX_TOKENS} tokens are supported")
         if not tokens:
             return []
         feats = [token_features(tokens, i, self.gazetteer,
                                 keep_identity=word_mask[i] if word_mask else True)
                  for i in range(len(tokens))]
-        # dp[tag] = (best score, backpointer list)
-        dp = {tag: (self._transition(START, tag) + self._emission(feats[0], tag), [])
+        # dp[tag] = best score; backpointers[i][tag] = best previous tag.
+        dp = {tag: self._transition(START, tag) + self._emission(feats[0], tag)
               for tag in TAGS if _valid(START, tag)}
+        backpointers: list[dict[str, str]] = []
         for i in range(1, len(tokens)):
-            new_dp = {}
+            new_dp: dict[str, float] = {}
+            pointers: dict[str, str] = {}
             for tag in TAGS:
-                best_score, best_path = None, None
+                best_score, best_prev = None, None
                 emit = self._emission(feats[i], tag)
-                for prev, (score, path) in dp.items():
+                for prev, score in dp.items():
                     if not _valid(prev, tag):
                         continue
                     cand = score + self._transition(prev, tag) + emit
                     if best_score is None or cand > best_score:
-                        best_score, best_path = cand, path + [prev]
-                if best_score is not None:
-                    new_dp[tag] = (best_score, best_path)
+                        best_score, best_prev = cand, prev
+                if best_score is not None and best_prev is not None:
+                    new_dp[tag] = best_score
+                    pointers[tag] = best_prev
             dp = new_dp
-        best_tag = max(dp, key=lambda t: dp[t][0])
-        return dp[best_tag][1] + [best_tag]
+            backpointers.append(pointers)
+        tag = max(dp, key=lambda t: dp[t])
+        path = [tag]
+        for pointers in reversed(backpointers):
+            tag = pointers[tag]
+            path.append(tag)
+        return list(reversed(path))
 
     # -- training ----------------------------------------------------
     def _update(self, tokens, gold, pred, lr: float = 1.0, word_mask=None):
@@ -147,6 +162,8 @@ class SequenceLabeller:
         return history
 
     def predict(self, tokens: list[str]) -> list[str]:
+        if len(tokens) > MAX_TOKENS:
+            raise ValueError(f"at most {MAX_TOKENS} tokens are supported")
         return self.decode(tokens)
 
 
